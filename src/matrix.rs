@@ -493,11 +493,16 @@ where
                 self.swap_rows(i, imax);
             }
 
-            for j in i + 1..N {
-                self[(j, i)] = self[(j, i)].clone() / self[(i, i)].clone();
-                for k in i + 1..N {
-                    self[(j, k)] =
-                        self[(j, k)].clone() - self[(j, i)].clone() * self[(i, k)].clone();
+            let pivot = self.0[i][i].clone();
+            for dst in &mut self.0[i][i + 1..] {
+                *dst = dst.clone() / pivot.clone();
+            }
+            let (left, right) = self.0.split_at_mut(i + 1);
+            let piv_col = &left[i][i + 1..];
+            for col in right.iter_mut() {
+                let factor = col[i].clone();
+                for (dst, mult) in col[i + 1..].iter_mut().zip(piv_col) {
+                    *dst = dst.clone() - mult.clone() * factor.clone();
                 }
             }
         }
@@ -1103,54 +1108,25 @@ where
 
 impl<T, const N: usize, const M: usize, const P: usize> Mul<Matrix<T, M, { P }>> for Matrix<T, N, M>
 where
-    T: Add<T, Output = T> + Mul<T, Output = T> + Clone,
-    ColumnVector<T, M>: InnerSpace,
+    T: Add<T, Output = T> + Mul<T, Output = T> + Zero + Clone,
 {
-    type Output = Matrix<<ColumnVector<T, M> as VectorSpace>::Scalar, N, { P }>;
+    type Output = Matrix<T, N, { P }>;
 
+    #[inline]
     fn mul(self, rhs: Matrix<T, M, { P }>) -> Self::Output {
-        // It might not seem that Rust's type system is helping me at all here,
-        // but that's absolutely not true. I got the arrays iterations wrong on
-        // the first try and Rust was nice enough to inform me of that fact.
-        let mut mat =
-            MaybeUninit::<[[<ColumnVector<T, M> as VectorSpace>::Scalar; N]; P]>::uninit();
-        let matp = &mut mat as *mut MaybeUninit<[[<Matrix<T, M, 1> as VectorSpace>::Scalar; N]; P]>
-            as *mut [<ColumnVector<T, M> as VectorSpace>::Scalar; N];
+        let mut out = Matrix::<T, N, P>::zero();
         for i in 0..P {
-            let mut column =
-                MaybeUninit::<[<ColumnVector<T, M> as VectorSpace>::Scalar; N]>::uninit();
-            let columnp = &mut column
-                as *mut MaybeUninit<[<Matrix<T, M, 1> as VectorSpace>::Scalar; N]>
-                as *mut <ColumnVector<T, M> as VectorSpace>::Scalar;
-            for j in 0..N {
-                // Fetch the current row:
-                let mut row = MaybeUninit::<[T; M]>::uninit();
-                let rowp = &mut row as *mut MaybeUninit<[T; M]> as *mut T;
-                for k in 0..M {
-                    unsafe {
-                        rowp.add(k).write(self.0[k][j].clone());
-                    }
+            let out_col = &mut out.0[i];
+            let rhs_col = &rhs.0[i];
+            for k in 0..M {
+                let a_col = &self.0[k];
+                let s = &rhs_col[k];
+                for (dst, a) in out_col.iter_mut().zip(a_col) {
+                    *dst = dst.clone() + a.clone() * s.clone();
                 }
-                let row = unsafe { row.assume_init() };
-                unsafe {
-                    columnp
-                        .add(j)
-                        .write(Matrix([row]).dot(Matrix([rhs.0[i].clone()])));
-                }
-            }
-            /*
-            let column = Vector::<<Vector<T, M> as VectorSpace>::Scalar, N>(unsafe {
-                column.assume_init()
-            });
-             */
-            let column = unsafe { column.assume_init() };
-            unsafe {
-                matp.add(i).write(column);
             }
         }
-        Matrix::<<ColumnVector<T, M> as VectorSpace>::Scalar, N, { P }>(unsafe {
-            mat.assume_init()
-        })
+        out
     }
 }
 
@@ -1389,22 +1365,24 @@ where
     }
 
     /// Solves the linear equation `self * x = b` and returns `x`.
+    #[inline]
     pub fn solve(&self, b: ColumnVector<T, N>) -> ColumnVector<T, N> {
         let Matrix([mut x]) = self.0 * b;
-        for i in 0..N {
-            for k in 0..i {
-                x[i] = x[i].clone() - self[(i, k)].clone() * x[k].clone();
+        for k in 0..N {
+            let xk = x[k].clone();
+            let col = &self.1 .0[k][k + 1..];
+            for (xi, lij) in x[k + 1..].iter_mut().zip(col) {
+                *xi = xi.clone() - lij.clone() * xk.clone();
             }
         }
 
-        for i in (0..N).rev() {
-            for k in i + 1..N {
-                x[i] = x[i].clone() - self[(i, k)].clone() * x[k].clone();
+        for k in (0..N).rev() {
+            let xk = x[k].clone() / self.1 .0[k][k].clone();
+            x[k] = xk.clone();
+            let col = &self.1 .0[k][..k];
+            for (xi, uij) in x[..k].iter_mut().zip(col) {
+                *xi = xi.clone() - uij.clone() * xk.clone();
             }
-
-            // TODO(map): Consider making DivAssign a requirement so that we
-            // don't have to clone here.
-            x[i] = x[i].clone() / self[(i, i)].clone();
         }
         Matrix([x])
     }
@@ -1908,6 +1886,72 @@ mod tests {
         assert_eq!(m, matrix![[1.0, 2.0], [3.0, 4.0]]);
         m.swap_rows(0, 0);
         assert_eq!(m, matrix![[1.0, 2.0], [3.0, 4.0]]);
+    }
+
+    #[test]
+    fn test_mul_bit_exact_and_rectangular() {
+        fn naive_mul<const N: usize, const M: usize, const P: usize>(
+            a: Matrix<f64, N, M>,
+            b: Matrix<f64, M, P>,
+        ) -> Matrix<f64, N, P> {
+            let mut out = [[0.0f64; N]; P];
+            for i in 0..P {
+                for j in 0..N {
+                    let mut sum = 0.0f64;
+                    for k in 0..M {
+                        sum = sum + a.0[k][j] * b.0[i][k];
+                    }
+                    out[i][j] = sum;
+                }
+            }
+            Matrix(out)
+        }
+
+        let mut a = [[0.0f64; 5]; 7];
+        for c in 0..7 {
+            for r in 0..5 {
+                a[c][r] = ((c * 13 + r * 7) as f64) * 0.125 - 2.0;
+            }
+        }
+        let mut b = [[0.0f64; 7]; 3];
+        for c in 0..3 {
+            for r in 0..7 {
+                b[c][r] = ((c * 11 + r * 5) as f64) * 0.25 - 1.5;
+            }
+        }
+        let ma = Matrix::from(a);
+        let mb = Matrix::from(b);
+        let got = ma * mb;
+        let expected = naive_mul(ma, mb);
+        for i in 0..3 {
+            for j in 0..5 {
+                assert_eq!(got.0[i][j].to_bits(), expected.0[i][j].to_bits());
+            }
+        }
+
+        // Zero inner dimension
+        let z1 = Matrix::<f64, 4, 0>::from([[0.0f64; 4]; 0]);
+        let z2 = Matrix::<f64, 0, 3>::from([[], [], []]);
+        assert_eq!(z1 * z2, Matrix::<f64, 4, 3>::zero());
+    }
+
+    #[test]
+    fn test_lu_solve_larger() {
+        let mut a = [[0.0f64; 8]; 8];
+        for c in 0..8 {
+            for r in 0..8 {
+                a[c][r] = ((c * 19 + r * 7 + 3) % 29) as f64 * 0.1;
+            }
+            a[c][c] += 12.0;
+        }
+        let ma = Matrix::from(a);
+        let x_true = ColumnVector::from([1.0f64, -2.0, 3.5, -0.5, 4.0, -1.25, 2.75, -3.0]);
+        let b = ma * x_true;
+        let lu = ma.lu().unwrap();
+        let x_got = lu.solve(b);
+        for i in 0..8 {
+            assert!((x_got.0[0][i] - x_true.0[0][i]).abs() < 1e-12);
+        }
     }
 
     /*
