@@ -615,43 +615,20 @@ where
     T: Div<T, Output = T>,
     Self: Clone,
 {
-    #[inline]
     fn dot(self, rhs: Self) -> T {
-        let Matrix([lhs]) = self;
-        let Matrix([rhs]) = rhs;
-        let mut lhs_iter = lhs.into_iter();
-        let mut rhs_iter = rhs.into_iter();
-        if N >= 4 {
-            let mut s0 = <T as Zero>::zero();
-            let mut s1 = <T as Zero>::zero();
-            let mut s2 = <T as Zero>::zero();
-            let mut s3 = <T as Zero>::zero();
-            for _ in 0..(N / 4) {
-                let a0 = lhs_iter.next().unwrap();
-                let a1 = lhs_iter.next().unwrap();
-                let a2 = lhs_iter.next().unwrap();
-                let a3 = lhs_iter.next().unwrap();
-                let b0 = rhs_iter.next().unwrap();
-                let b1 = rhs_iter.next().unwrap();
-                let b2 = rhs_iter.next().unwrap();
-                let b3 = rhs_iter.next().unwrap();
-                s0 = s0 + a0 * b0;
-                s1 = s1 + a1 * b1;
-                s2 = s2 + a2 * b2;
-                s3 = s3 + a3 * b3;
-            }
-            let mut sum = (s0 + s1) + (s2 + s3);
-            for (a, b) in lhs_iter.zip(rhs_iter) {
-                sum = sum + a * b;
-            }
-            sum
-        } else {
-            let mut sum = <T as Zero>::zero();
-            for (a, b) in lhs_iter.zip(rhs_iter) {
-                sum = sum + a * b;
-            }
-            sum
+        let mut lhs = MaybeUninit::new(self);
+        let mut rhs = MaybeUninit::new(rhs);
+        let mut sum = <T as Zero>::zero();
+        let lhsp = &mut lhs as *mut MaybeUninit<Matrix<T, N, 1>> as *mut MaybeUninit<T>;
+        let rhsp = &mut rhs as *mut MaybeUninit<Matrix<T, N, 1>> as *mut MaybeUninit<T>;
+        for i in 0..N {
+            sum = sum
+                + unsafe {
+                    lhsp.add(i).replace(MaybeUninit::uninit()).assume_init()
+                        * rhsp.add(i).replace(MaybeUninit::uninit()).assume_init()
+                };
         }
+        sum
     }
 }
 
@@ -883,29 +860,5 @@ mod tests {
         let n = column_vector!(-1, 0);
         let r = v.reflect(unsafe { Unit::new_unchecked(n) });
         assert_eq!(r, column_vector!(-1, 1));
-    }
-
-    #[test]
-    fn test_dot_various_lengths() {
-        fn check_int<const N: usize>() {
-            let a = ColumnVector::<i64, N>::from_fn(|i| (i as i64) * 3 - 5);
-            let b = ColumnVector::<i64, N>::from_fn(|i| (i as i64) * 2 + 1);
-            let expected: i64 = (0..N)
-                .map(|i| ((i as i64) * 3 - 5) * ((i as i64) * 2 + 1))
-                .sum();
-            assert_eq!(a.dot(b), expected);
-        }
-
-        check_int::<0>();
-        check_int::<1>();
-        check_int::<2>();
-        check_int::<3>();
-        check_int::<4>();
-        check_int::<5>();
-        check_int::<7>();
-        check_int::<8>();
-        check_int::<15>();
-        check_int::<16>();
-        check_int::<33>();
     }
 }

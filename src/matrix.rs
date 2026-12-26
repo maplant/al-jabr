@@ -1114,19 +1114,15 @@ where
 
     #[inline]
     fn mul(self, rhs: Matrix<T, M, { P }>) -> Self::Output {
-        let mut out = Matrix::<T, N, P>::zero();
-        for i in 0..P {
-            let out_col = &mut out.0[i];
-            let rhs_col = &rhs.0[i];
-            for k in 0..M {
-                let a_col = &self.0[k];
-                let s = &rhs_col[k];
+        let mut out: [[T; N]; P] = core::array::from_fn(|_| core::array::from_fn(|_| T::zero()));
+        for (out_col, rhs_col) in out.iter_mut().zip(&rhs.0) {
+            for (a_col, s) in self.0.iter().zip(rhs_col) {
                 for (dst, a) in out_col.iter_mut().zip(a_col) {
                     *dst = dst.clone() + a.clone() * s.clone();
                 }
             }
         }
-        out
+        Matrix(out)
     }
 }
 
@@ -1376,13 +1372,12 @@ where
             }
         }
 
-        for k in (0..N).rev() {
-            let xk = x[k].clone() / self.1 .0[k][k].clone();
-            x[k] = xk.clone();
-            let col = &self.1 .0[k][..k];
-            for (xi, uij) in x[..k].iter_mut().zip(col) {
-                *xi = xi.clone() - uij.clone() * xk.clone();
+        for i in (0..N).rev() {
+            let mut xi = x[i].clone();
+            for k in i + 1..N {
+                xi = xi - self.1 .0[k][i].clone() * x[k].clone();
             }
+            x[i] = xi / self.1 .0[i][i].clone();
         }
         Matrix([x])
     }
@@ -1895,28 +1890,28 @@ mod tests {
             b: Matrix<f64, M, P>,
         ) -> Matrix<f64, N, P> {
             let mut out = [[0.0f64; N]; P];
-            for i in 0..P {
-                for j in 0..N {
+            for (i, out_col) in out.iter_mut().enumerate() {
+                for (j, dst) in out_col.iter_mut().enumerate() {
                     let mut sum = 0.0f64;
                     for k in 0..M {
-                        sum = sum + a.0[k][j] * b.0[i][k];
+                        sum += a.0[k][j] * b.0[i][k];
                     }
-                    out[i][j] = sum;
+                    *dst = sum;
                 }
             }
             Matrix(out)
         }
 
         let mut a = [[0.0f64; 5]; 7];
-        for c in 0..7 {
-            for r in 0..5 {
-                a[c][r] = ((c * 13 + r * 7) as f64) * 0.125 - 2.0;
+        for (c, col) in a.iter_mut().enumerate() {
+            for (r, dst) in col.iter_mut().enumerate() {
+                *dst = ((c * 13 + r * 7) as f64) * 0.125 - 2.0;
             }
         }
         let mut b = [[0.0f64; 7]; 3];
-        for c in 0..3 {
-            for r in 0..7 {
-                b[c][r] = ((c * 11 + r * 5) as f64) * 0.25 - 1.5;
+        for (c, col) in b.iter_mut().enumerate() {
+            for (r, dst) in col.iter_mut().enumerate() {
+                *dst = ((c * 11 + r * 5) as f64) * 0.25 - 1.5;
             }
         }
         let ma = Matrix::from(a);
@@ -1933,16 +1928,35 @@ mod tests {
         let z1 = Matrix::<f64, 4, 0>::from([[0.0f64; 4]; 0]);
         let z2 = Matrix::<f64, 0, 3>::from([[], [], []]);
         assert_eq!(z1 * z2, Matrix::<f64, 4, 3>::zero());
+
+        // Non-associative f64 and signed-integer intermediate overflow preserve exact k=0..M order
+        let row_f = Matrix::<f64, 1, 4>::from([[1e16], [1.0], [-1e16], [1.0]]);
+        let ones_f = ColumnVector::from([1.0_f64; 4]);
+        assert_eq!((row_f * ones_f).0[0][0].to_bits(), 1.0_f64.to_bits());
+
+        let row_i = Matrix::<i64, 1, 4>::from([[-1], [0], [1], [i64::MAX]]);
+        let ones_i = ColumnVector::from([1_i64; 4]);
+        assert_eq!((row_i * ones_i).0[0][0], i64::MAX);
+    }
+
+    #[test]
+    fn test_lu_solve_preserves_order() {
+        // U = [[1, -1, 1], [0, 1, 0], [0, 0, 1]] (column-major)
+        let u = Matrix::from([[1.0_f64, 0.0, 0.0], [-1.0, 1.0, 0.0], [1.0, 0.0, 1.0]]);
+        let lu = u.lu().unwrap();
+        let sol = lu.solve(ColumnVector::from([1e16_f64, 1.0, 1e16]));
+        // Ascending k=1..3 computes ((1e16 - (-1)*1) - 1*1e16) / 1 == 0.0
+        assert_eq!(sol.0[0][0].to_bits(), 0.0_f64.to_bits());
     }
 
     #[test]
     fn test_lu_solve_larger() {
         let mut a = [[0.0f64; 8]; 8];
-        for c in 0..8 {
-            for r in 0..8 {
-                a[c][r] = ((c * 19 + r * 7 + 3) % 29) as f64 * 0.1;
+        for (c, col) in a.iter_mut().enumerate() {
+            for (r, dst) in col.iter_mut().enumerate() {
+                *dst = ((c * 19 + r * 7 + 3) % 29) as f64 * 0.1;
             }
-            a[c][c] += 12.0;
+            col[c] += 12.0;
         }
         let ma = Matrix::from(a);
         let x_true = ColumnVector::from([1.0f64, -2.0, 3.5, -0.5, 4.0, -1.25, 2.75, -3.0]);
